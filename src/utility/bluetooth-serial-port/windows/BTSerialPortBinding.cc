@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2bth.h>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <stdlib.h>
 #include "../BluetoothException.h"
@@ -17,6 +19,8 @@ struct bluetooth_data
 {
 	SOCKET s;
 	bool initialized;
+	std::atomic<bool> closing{true};
+	std::mutex readMutex;
 };
 
 using namespace std;
@@ -82,7 +86,7 @@ void BTSerialPortBinding::Connect()
 			if (status != SOCKET_ERROR)
 			{
 				unsigned long enableNonBlocking = 1;
-				ioctlsocket(data->s, FIONBIO, &enableNonBlocking);
+				status = ioctlsocket(data->s, FIONBIO, &enableNonBlocking);
 			}
 		}
 	}
@@ -91,15 +95,17 @@ void BTSerialPortBinding::Connect()
 	{
 		string message = BluetoothHelpers::GetWSAErrorMessage(WSAGetLastError());
 
-		if (data->s != INVALID_SOCKET)
-			closesocket(data->s);
+		Close();
 
 		throw BluetoothException("Cannot connect: " + message);
 	}
+	data->closing = false;
 }
 
 void BTSerialPortBinding::Close()
 {
+	data->closing = true;
+	std::lock_guard<std::mutex> lock(data->readMutex);
 	if (data->s != INVALID_SOCKET)
 	{
 		closesocket(data->s);
@@ -109,6 +115,7 @@ void BTSerialPortBinding::Close()
 
 int BTSerialPortBinding::Read(char *buffer, int length)
 {
+	std::lock_guard<std::mutex> lock(data->readMutex);
 	if (data->s == INVALID_SOCKET)
 		throw BluetoothException("connection has been closed");
 
@@ -118,26 +125,27 @@ int BTSerialPortBinding::Read(char *buffer, int length)
 	if (length == 0)
 		return 0;
 
-	fd_set set;
-	FD_ZERO(&set);
-	FD_SET(data->s, &set);
-
-	int size = -1;
-
-	//timeval timeout { 0, 0 };
-
-	if (select(static_cast<int>(data->s) + 1, &set, nullptr, nullptr, nullptr/*&timeout*/) >= 0)
+	while (!data->closing)
 	{
-		if (FD_ISSET(data->s, &set))
-			size = recv(data->s, buffer, length, 0);
-		else // when no data is read from rfcomm the connection has been closed.
-			size = 0; // TODO: throw ?
+		fd_set set;
+		FD_ZERO(&set);
+		FD_SET(data->s, &set);
+		// Let Close stop the reader before releasing the socket.
+		timeval timeout{0, 250000};
+		const int ready = select(0, &set, nullptr, nullptr, &timeout);
+		if (ready == SOCKET_ERROR)
+			throw BluetoothException(BluetoothHelpers::GetWSAErrorMessage(WSAGetLastError()));
+		if (ready == 0 || data->closing)
+			continue;
+
+		const int size = recv(data->s, buffer, length, 0);
+		if (size >= 0)
+			return size;
+		const int error = WSAGetLastError();
+		if (error != WSAEWOULDBLOCK && error != WSAEINTR)
+			throw BluetoothException(BluetoothHelpers::GetWSAErrorMessage(error));
 	}
-
-	if (size < 0)
-		throw BluetoothException("Error reading from connection");
-
-	return size;
+	throw BluetoothException("connection has been closed");
 }
 
 void BTSerialPortBinding::Write(const char *buffer, int length)

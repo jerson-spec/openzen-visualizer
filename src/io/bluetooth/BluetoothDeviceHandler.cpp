@@ -17,7 +17,7 @@
 namespace zen
 {
     BluetoothDeviceHandler::BluetoothDeviceHandler(std::string_view address) noexcept
-        : m_address(address), m_buffer(256, std::byte(0))
+        : m_address(address)
     {}
 
     BluetoothDeviceHandler::~BluetoothDeviceHandler() {
@@ -53,22 +53,21 @@ namespace zen
             // note: this call will block indefinately if no data arrives
             auto nBytes = m_device->Read(reinterpret_cast<char *>(m_buffer.data()), static_cast<int>(m_buffer.size()));
             SPDLOG_DEBUG("Read {0} bytes trom bluetooth interface", nBytes);
-            if (nBytes == 0)
+            if (nBytes == 0) {
+                if (!m_connectionClosed) spdlog::warn("Bluetooth peer closed the RFCOMM stream");
                 return nonstd::make_unexpected(ZenError_Io_ReadFailed);
-            m_buffer.resize(nBytes);
+            }
+            return std::vector<std::byte>(m_buffer.begin(), m_buffer.begin() + nBytes);
         } catch(BluetoothException & be) {
             if (m_connectionClosed) {
                 // the read returend an exception because the connection has been closed
                 // and the pselect in the m_device->Read was terminated.
-                m_buffer.resize(0);
-                return m_buffer;
+                return std::vector<std::byte>{};
             } else {
                 spdlog::warn("Exception while reading from bluetooth device: {0}", be.what());
                 return nonstd::make_unexpected(ZenError_Io_ReadFailed);
             }
         }
-        // copy return buffer
-        return m_buffer;
     }
 
     ZenError BluetoothDeviceHandler::send(gsl::span<const std::byte> data) noexcept

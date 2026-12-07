@@ -22,6 +22,7 @@
 
 #include <gsl/span>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,7 +55,7 @@ namespace zen
         std::string m_address;
         std::unique_ptr<BTSerialPortBinding> m_device;
 
-        std::vector<std::byte> m_buffer;
+        std::array<std::byte, 256> m_buffer{};
 
         // will be set to true after the connection has been closed
         // so we know if an exception from the BT system is because
