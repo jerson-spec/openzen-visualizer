@@ -6,6 +6,8 @@ add_executable(OpenZenVisualizer
     main.cpp
     DataBuffer.h
     SensorThread.h
+    ImuRecording.h
+    ExcelLogExport.h
     GuiRenderer.h
     DeltaTEstimator.h
     MagEllipsoidCalib.h

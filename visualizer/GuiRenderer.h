@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DataBuffer.h"
+#include "ExcelLogExport.h"
 #include "MagEllipsoidCalib.h"
 #include "MagFieldMap.h"
 #include "imgui.h"
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <ctime>
 #include <functional>
+#include <future>
 #include <algorithm>
 
 struct GuiState {
@@ -59,9 +61,6 @@ struct GuiState {
     int historyLength = 250;                  //  500  250ImPlot  2.5s@100Hz 
     float plotHeight = 150.0f;
 
-    bool isRecording = false;
-    std::string recordFilePath;
-    uint64_t recordCount = 0;
 };
 
 class SensorThread;
@@ -71,7 +70,6 @@ public:
     GuiRenderer(DataBuffer& buffer, SensorThread& sensorThread)
         : m_buffer(buffer)
         , m_sensorThread(sensorThread)
-        , m_samplingRate(100)
     {}
 
     ~GuiRenderer() {}
@@ -80,10 +78,12 @@ public:
         renderAccelWindow();
         renderGyroWindow();
         renderMagWindow();
-        renderEulerWindow();
-        renderLinAccWindow();
-        renderEnvWindow();
-        renderSensor3dWindow();
+        if (m_sensorThread.fullStream()) {
+            renderEulerWindow();
+            renderLinAccWindow();
+            renderEnvWindow();
+            renderSensor3dWindow();
+        }
         renderEkfCompareWindow();
         renderMagCalibWindow();
         renderSurveyWindow();
@@ -104,10 +104,12 @@ private:
         ImGui::Checkbox("Acceleration", &m_state.showAccelWindow);
         ImGui::Checkbox("Gyroscope", &m_state.showGyroWindow);
         ImGui::Checkbox("Magnetometer", &m_state.showMagWindow);
-        ImGui::Checkbox("Euler Angles", &m_state.showEulerWindow);
-        ImGui::Checkbox("Linear Acceleration", &m_state.showLinAccWindow);
-        ImGui::Checkbox("Environment", &m_state.showEnvWindow);
-        ImGui::Checkbox("Sensor 3D", &m_state.showSensor3dWindow);
+        if (m_sensorThread.fullStream()) {
+            ImGui::Checkbox("Euler Angles", &m_state.showEulerWindow);
+            ImGui::Checkbox("Linear Acceleration", &m_state.showLinAccWindow);
+            ImGui::Checkbox("Environment", &m_state.showEnvWindow);
+            ImGui::Checkbox("Sensor 3D", &m_state.showSensor3dWindow);
+        }
         ImGui::Checkbox("Euler Compare", &m_state.showEkfCompareWindow);
         ImGui::Checkbox("Mag Calibration", &m_state.showMagCalibWindow);
         ImGui::Checkbox("Field Survey", &m_state.showSurveyWindow);
@@ -138,9 +140,11 @@ private:
                 ImGui::Text("Accel: X=%.2f Y=%.2f Z=%.2f g", d.acc[0], d.acc[1], d.acc[2]);
                 ImGui::Text("Gyro: X=%.1f Y=%.1f Z=%.1f deg/s", d.gyro[0], d.gyro[1], d.gyro[2]);
                 ImGui::Text("MagB: X=%.1f Y=%.1f Z=%.1f uT", d.magB[0], d.magB[1], d.magB[2]);
-                ImGui::Text("Euler: R=%.1f P=%.1f Y=%.1f deg", d.euler[0], d.euler[1], d.euler[2]);
-                ImGui::Text("LinAcc: X=%.2f Y=%.2f Z=%.2f g", d.linAcc[0], d.linAcc[1], d.linAcc[2]);
-                ImGui::Text("Temp: %.1f C | Pressure: %.1f mPa", d.temperature, d.pressure);
+                if (m_sensorThread.fullStream()) {
+                    ImGui::Text("Euler: R=%.1f P=%.1f Y=%.1f deg", d.euler[0], d.euler[1], d.euler[2]);
+                    ImGui::Text("LinAcc: X=%.2f Y=%.2f Z=%.2f g", d.linAcc[0], d.linAcc[1], d.linAcc[2]);
+                    ImGui::Text("Temp: %.1f C | Pressure: %.1f mPa", d.temperature, d.pressure);
+                }
             }
             if (ImGui::CollapsingHeader("Fused Data (Madgwick)", &m_state.secFused)) {
                 ImGui::Text("Fused Euler: R=%.1f P=%.1f Y=%.1f deg", d.fusedEuler[0], d.fusedEuler[1], d.fusedEuler[2]);
@@ -157,8 +161,8 @@ private:
                 ImGui::Text("EKF LinAcc: X=%.2f Y=%.2f Z=%.2f g", d.ekfLinAcc[0], d.ekfLinAcc[1], d.ekfLinAcc[2]);
                 ImGui::Text("EKF Quat: W=%.4f X=%.4f Y=%.4f Z=%.4f", d.ekfQuat[0], d.ekfQuat[1], d.ekfQuat[2], d.ekfQuat[3]);
             }
-            if (ImGui::CollapsingHeader("Sensor Quat / Buffer", &m_state.secQuat)) {
-                ImGui::Text("Sensor Quat: W=%.4f X=%.4f Y=%.4f Z=%.4f", d.quat[0], d.quat[1], d.quat[2], d.quat[3]);
+            if (ImGui::CollapsingHeader(m_sensorThread.fullStream() ? "Sensor Quat / Buffer" : "Buffer", &m_state.secQuat)) {
+                if (m_sensorThread.fullStream()) ImGui::Text("Sensor Quat: W=%.4f X=%.4f Y=%.4f Z=%.4f", d.quat[0], d.quat[1], d.quat[2], d.quat[3]);
                 ImGui::Text("Buffer: %zu samples", m_buffer.size());
             }
         } else {
@@ -170,28 +174,20 @@ private:
         // Gyro Integral:  dt
         //       
         //     /  dt/
-        const double effRate = m_sensorThread.effectiveDataRate();
-        if (effRate > 0.0) {
-            ImGui::Text("Event Rate: %.1f Hz (target %d Hz)", effRate, m_samplingRate);
-        }
-        // 区分两类"卡"：fps 低是渲染卡，Event Rate 掉是数据流断（蓝牙丢包/掉线）
         ImGui::Text("GUI Framerate: %.0f fps", ImGui::GetIO().Framerate);
-
-        // 传输方式 + 最近 5 秒实测数据率（PC 墙钟整窗计数）。
-        // Event Rate 是到达间隔的 EMA，蓝牙突发投递时读数来回摆；
-        // 传感器时间戳是 frameCount 的换算值、单位不可靠，所以这里用墙钟
-        {
-            ImGui::Text("Link: %s | Data rate (5s): %.1f Hz",
-                        m_sensorThread.linkIoType().c_str(),
-                        m_sensorThread.linkRate5s());
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(
-                    "Bluetooth = Classic SPP (high bandwidth), Ble = BLE (often 30-50 Hz ceiling).\n"
-                    "Data rate = samples per wall-clock second over the last 5 s window.\n"
-                    "Far below 100 Hz means the wireless link, not the GUI, is the bottleneck.");
-            }
+        ImGui::Text("Configured: %d Hz | %s", m_sensorThread.samplingRate(),
+                    m_sensorThread.streamProfileName());
+        const double age = m_sensorThread.eventAgeSeconds();
+        ImGui::Text("Link: %s | Received (5s): %.1f samples/s",
+                    m_sensorThread.linkIoType().c_str(), age < 1.5 ? m_sensorThread.linkRate5s() : 0.0);
+        if (m_sensorThread.isConnected() && age >= 1.5 && age < 1e8)
+            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.25f, 1.0f), "No IMU samples for %.1f s", age);
+        else if (!m_sensorThread.isConnected()) {
+            const auto error = m_sensorThread.lastError();
+            if (!error.empty()) ImGui::TextUnformatted(error.c_str());
         }
-        const float* gi = m_sensorThread.gyroIntegral();
+
+        const auto gi = m_sensorThread.gyroIntegral();
         ImGui::Text("Gyro Integral: X=%.1f Y=%.1f Z=%.1f deg", gi[0], gi[1], gi[2]);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Pure gyro integration, no fusion correction.\nRotate ~90 deg slowly about one axis:\nthat channel should change ~90 deg.\nIf OK but filters are wrong -> mag/accel correction issue.\nIf also wrong -> dt or gyro data issue.");
@@ -282,58 +278,58 @@ private:
         ImGui::Text("Data Recording");
         ImGui::Separator();
 
-        if (!m_sensorThread.isRecording()) {
-            if (ImGui::Button("Start Recording")) {
-                if (startRecording()) {
-                    ImGui::OpenPopup("Recording Started");
-                }
-            }
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 100, 100, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 150, 150, 255));
-            if (ImGui::Button("Stop Recording")) {
-                stopRecording();
-                ImGui::OpenPopup("Recording Stopped");
-            }
-            ImGui::PopStyleColor(2);
+        auto& recording = m_sensorThread.recording();
+        if (auto summary = recording.takeSummary()) {
+            m_recordingSummary = std::move(summary);
+            m_excelExportStatus.clear();
+        }
+        if (m_excelExport.valid()
+            && m_excelExport.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            m_excelExportStatus = m_excelExport.get();
+
+        using RecordingState = ImuRecording::State;
+        const auto recordingState = recording.state();
+        if (recordingState == RecordingState::Idle && m_sensorThread.isConnected()
+            && m_sensorThread.eventAgeSeconds() < 1.5) {
+            if (ImGui::Button("Start Recording")) recording.requestStart();
+        } else if (recordingState == RecordingState::Recording) {
+            if (ImGui::Button("Stop Recording")) recording.requestStop();
+            const auto path = recording.path();
+            if (!path.empty()) ImGui::Text("File: %s", path.c_str());
+        } else if (recordingState == RecordingState::Starting) {
+            ImGui::TextUnformatted("Opening recording...");
+        } else if (recordingState == RecordingState::Stopping) {
+            ImGui::TextUnformatted("Saving recording...");
         }
 
-        if (!m_state.recordFilePath.empty()) {
-            ImGui::Text("File: %s", m_state.recordFilePath.c_str());
-        }
-        ImGui::Text("Records: %llu", m_state.recordCount);
-
-        if (ImGui::BeginPopup("Recording Started")) {
-            ImGui::Text("Recording started!");
-            ImGui::Text("File: %s", m_state.recordFilePath.c_str());
-            ImGui::Separator();
-            if (ImGui::Button("OK")) {
-                ImGui::CloseCurrentPopup();
+        if (m_recordingSummary && recordingState == RecordingState::Idle) {
+            const auto& summary = *m_recordingSummary;
+            if (!summary.path.empty()) ImGui::Text("File: %s", summary.path.c_str());
+            if (!summary.autoPath.empty()) ImGui::Text("Auto log: %s", summary.autoPath.c_str());
+            if (!summary.status.empty()) ImGui::TextUnformatted(summary.status.c_str());
+            ImGui::Text("Recorded: %llu samples", summary.actual);
+            if (summary.receivedRate > 0.0)
+                ImGui::Text("Received during recording: %.1f samples/s", summary.receivedRate);
+            if (summary.hasLossEstimate()) {
+                ImGui::Text("Frame loss: %.2f%% (%llu missing)", summary.lossPercent(), summary.missing);
+                ImGui::Text("Largest sensor gap: %.0f ms", summary.maxSensorGap * 1000.0);
+            } else if (summary.actual > 0) {
+                ImGui::Text("Frame loss unavailable (%llu counter discontinuities)", summary.discontinuities);
             }
-            ImGui::EndPopup();
-        }
-
-        if (ImGui::BeginPopup("Recording Stopped")) {
-            ImGui::Text("Recording stopped!");
-            ImGui::Text("File: %s", m_state.recordFilePath.c_str());
-            ImGui::Separator();
-            ImGui::Text("Target Rate: %d Hz", m_samplingRate);
-            ImGui::Separator();
-            ImGui::Text("PC Duration: %.4f sec", m_pcDuration);
-            ImGui::Text("Sensor Span: %.4f sec", m_sensorDuration);
-            ImGui::Separator();
-            ImGui::Text("Expected (PC): %llu", m_expectedPcCount);
-            ImGui::Text("Expected (Sensor): %llu", m_expectedSensorCount);
-            ImGui::Text("Actual: %llu", m_actualCount);
-            ImGui::Separator();
-            if (m_expectedSensorCount > 0) {
-                ImGui::Text("Deviation: %.2f %%", m_diffRatio);
+            if (summary.actual > 1)
+                ImGui::Text("Largest host arrival gap: %.0f ms", summary.maxArrivalGap * 1000.0);
+            if (summary.actual > 0 && !m_excelExport.valid() && ImGui::Button("Export for Excel")) {
+                m_excelExportStatus.clear();
+                m_excelExport = std::async(std::launch::async, [path = summary.path] {
+                    try {
+                        return exportImuLogForExcel(path);
+                    } catch (const std::exception& error) {
+                        return std::string("Excel export failed: ") + error.what();
+                    }
+                });
             }
-            ImGui::Separator();
-            if (ImGui::Button("OK")) {
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
+            if (m_excelExport.valid()) ImGui::TextUnformatted("Exporting for Excel...");
+            if (!m_excelExportStatus.empty()) ImGui::TextWrapped("%s", m_excelExportStatus.c_str());
         }
 
         ImGui::End();
@@ -664,9 +660,18 @@ private:
     /// v0 语义：场图是"按格点的离散表"，补偿时传感器必须在"活动格"上——
     /// 格点选错 = 扣除错误的干扰向量。自动定位（磁指纹匹配）是下一阶段。
     void renderFieldMapWindow() {
-        if (!m_state.showFieldMapWindow) return;
+        auto& recording = m_sensorThread.recording();
+        const auto logUnavailable = [&](const char* status) {
+            if (m_mapAuto)
+                recording.recordAutoDecision(WallClockSource{}(), {status, {}, {}, m_mapFpHeading});
+        };
+        if (!m_state.showFieldMapWindow) {
+            logUnavailable("WINDOW_HIDDEN");
+            return;
+        }
         ImGui::SetNextWindowSize(ImVec2(680, 500), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Field Map", &m_state.showFieldMapWindow)) {
+            logUnavailable("WINDOW_HIDDEN");
             ImGui::End();
             return;
         }
@@ -696,7 +701,66 @@ private:
         ImGui::SameLine();
         ImGui::TextDisabled("%s", m_mapMsg.c_str());
 
-        if (!fmap.ok) {
+        auto labelGetter = [](void* data, int idx, const char** out) {
+            const auto* es = static_cast<const std::vector<MagFieldMap::Entry>*>(data);
+            if (idx < 0 || idx >= (int)es->size()) return false;
+            *out = (*es)[idx].label;
+            return true;
+        };
+        const int count = static_cast<int>(fmap.entries.size());
+        const bool hasCells = fmap.ok && count > 0;
+        ImGui::BeginDisabled(!hasCells);
+        if (ImGui::Checkbox("Auto-select active cell (fingerprint)", &m_mapAuto)) {
+            m_autoCandidate = -1;
+            m_autoStreak = 0;
+            m_autoDispText[0] = '\0';
+        }
+        ImGui::EndDisabled();
+
+        const bool isRecording = recording.state() == ImuRecording::State::Recording;
+        if (hasCells && isRecording) {
+            const auto path = recording.path();
+            if (m_arrivalRecording != path) {
+                m_arrivalRecording = path;
+                m_arrivalSelection = fmap.refIndex;
+                m_arrivalFeedback.clear();
+            }
+        }
+        ImGui::BeginDisabled(!hasCells);
+        ImGui::SetNextItemWidth(150);
+        if (hasCells) {
+            m_arrivalSelection = std::clamp(m_arrivalSelection, 0, count - 1);
+            ImGui::Combo("Actual cell", &m_arrivalSelection, labelGetter,
+                         (void*)&fmap.entries, count);
+        } else if (ImGui::BeginCombo("Actual cell", "No map")) {
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool canMarkArrival = hasCells && m_mapAuto && isRecording;
+        ImGui::BeginDisabled(!canMarkArrival);
+        if (ImGui::Button("Mark arrival")) {
+            const std::string label = fmap.entries[m_arrivalSelection].label;
+            if (recording.markAutoArrival(WallClockSource{}(), label)) {
+                m_arrivalFeedback = "Marked " + label;
+                if (m_arrivalSelection + 1 < count) ++m_arrivalSelection;
+            } else {
+                m_arrivalFeedback = "Arrival was not recorded";
+            }
+        }
+        ImGui::EndDisabled();
+        if (!hasCells) {
+            ImGui::TextDisabled("Build a field map to select the actual cell.");
+        } else if (!m_mapAuto) {
+            ImGui::TextDisabled("Enable Auto-select active cell to mark arrivals.");
+        } else if (!isRecording) {
+            ImGui::TextDisabled("Start IMU recording to mark arrivals.");
+        } else if (!m_arrivalFeedback.empty()) {
+            ImGui::TextUnformatted(m_arrivalFeedback.c_str());
+        }
+
+        if (!hasCells) {
+            logUnavailable("NO_MAP");
             ImGui::TextWrapped("No map yet. Mark cells with the Field Survey window "
                                "(labels like REF, A1 ...), then press Build.");
             ImGui::End();
@@ -724,12 +788,6 @@ private:
         }
 
         // ---- 参考格 / 活动格 / 补偿开关 ----
-        auto labelGetter = [](void* data, int idx, const char** out) {
-            const auto* es = static_cast<const std::vector<MagFieldMap::Entry>*>(data);
-            if (idx < 0 || idx >= (int)es->size()) return false;
-            *out = (*es)[idx].label;
-            return true;
-        };
         ImGui::SetNextItemWidth(150);
         if (ImGui::Combo("Reference cell", &m_mapRefSel, labelGetter,
                          (void*)&fmap.entries, (int)fmap.entries.size())) {
@@ -749,14 +807,16 @@ private:
         // ---- 自动定位（Haverinen 2009 快照版基线）----
         // 用对水平朝向不变的指纹 (|B|, Zh) 做最近邻；静止占多数才参与匹配，
         // 同一格连续命中约 1 s 且明显优于次优才切换活动格（滞回，防抖动）。
-        if (ImGui::Checkbox("Auto-select active cell (fingerprint)", &m_mapAuto)) {
+        ImuRecording::AutoDecision decision{"DISABLED", {}, {}, m_mapFpHeading};
+        if (m_mapAuto && m_sensorThread.eventAgeSeconds() >= 1.5) {
+            decision.status = "PAUSED_NO_IMU";
             m_autoCandidate = -1;
             m_autoStreak = 0;
             m_autoDispText[0] = '\0';
-        }
-        if (m_mapAuto) {
-            ImGui::SameLine();
+            ImGui::TextDisabled("Auto-selection paused: no recent IMU samples.");
+        } else if (m_mapAuto) {
             ImGui::Checkbox("use heading (aligned placement)", &m_mapFpHeading);
+            decision.useHeading = m_mapFpHeading;
             std::vector<SensorData> data;
             const double rate5b = m_sensorThread.linkRate5s();
             int winA = rate5b > 1.0 ? (int)(rate5b * 1.5 + 0.5) : 150;
@@ -793,6 +853,7 @@ private:
                                                                     : 0.0,
                                                                 bestS, nextS);
                 if (cand < 0) {
+                    decision.status = "NO_CANDIDATE";
                     snprintf(txt, sizeof(txt), "auto: no map");
                 } else {
                     // 质量门限：区分度主要靠"明显优于次优"（简并/二义时拒锁）。
@@ -807,8 +868,22 @@ private:
                         m_sensorThread.setFieldMapActive(m_autoCandidate);
                         m_mapActiveSel = m_autoCandidate;
                     }
-                    const char* tag = (m_autoCandidate == m_sensorThread.fieldMapActive())
-                                    ? "LOCKED" : "candidate";
+                    // LOCKED 判据必须与质量门限绑定：候选==活动格只说明"没换格"，
+                    // 不说明匹配通过——旧判据在 score 远超门限（实际拒锁）时仍显示
+                    // LOCKED，Test A 的 12/13 拒锁全被误标（门限行为本身正确）。
+                    // 三态：LOCKED=门限通过且滞回满足，确认持有该格；
+                    // UNSTABLE=当前活动格指纹失配（环境漂移/离开建图区的健康信号）；
+                    // candidate=评估中（未达滞回或非当前格）。
+                    const bool lockHeld = goodMatch && m_autoStreak >= 60
+                                        && m_autoCandidate == m_sensorThread.fieldMapActive();
+                    const char* tag = lockHeld ? "LOCKED"
+                                    : (m_autoCandidate == m_sensorThread.fieldMapActive()
+                                           ? "UNSTABLE" : "candidate");
+                    decision.status = lockHeld ? "LOCKED" : (m_autoCandidate == m_sensorThread.fieldMapActive()
+                                      ? "UNSTABLE" : "CANDIDATE");
+                    decision.candidate = fmap.entries[m_autoCandidate].label;
+                    decision.score = bestS;
+                    if (nextS < 1e30) decision.next = nextS;
                     snprintf(txt, sizeof(txt),
                              "auto: %s %s (score %.2f, next %.2f, hold %.1fs)",
                              tag, fmap.entries[m_autoCandidate].label,
@@ -816,6 +891,7 @@ private:
                 }
             } else {
                 m_autoStreak = 0;   // 移动中：清零等待放稳
+                decision.status = "INSUFFICIENT_STILL_SAMPLES";
                 snprintf(txt, sizeof(txt), "auto: moving...");
             }
             // 状态行约 2 Hz 刷新（每 30 帧），数值不再逐帧跳动
@@ -824,6 +900,10 @@ private:
                 snprintf(m_autoDispText, sizeof(m_autoDispText), "%s", txt);
             ImGui::TextUnformatted(m_autoDispText);
         }
+        const int loggedActive = m_sensorThread.fieldMapActive();
+        if (loggedActive >= 0 && loggedActive < static_cast<int>(fmap.entries.size()))
+            decision.active = fmap.entries[loggedActive].label;
+        recording.recordAutoDecision(WallClockSource{}(), decision);
 
         // ---- 一致性警告 ----
         MagEllipsoidCalib::Result fit;
@@ -882,8 +962,8 @@ private:
                 ImGui::Text("Heading raw          : %8.2f deg", hRaw);
                 ImGui::Text("Heading compensated  : %8.2f deg", hComp);
                 ImGui::Text("Delta (comp - raw)   : %+8.2f deg", dlt);
-                ImGui::TextDisabled("comp = raw + delta;  |delta| should equal the active"
-                                    " cell's |dHeading| (sign flipped: delta = ref - cell)");
+                const double expectedDeg = fmap.headingCorrectionRad(act) * 180.0 / kPi;
+                ImGui::TextDisabled("Map predicts correction (REF - active): %+.2f deg", expectedDeg);
                 ImGui::TextDisabled("smoothed over ~1.5 s (%d samples); settles ~1.5 s"
                                     " after you stop moving", nUsed);
             }
@@ -1452,6 +1532,7 @@ private:
         const char* label1, const char* label2, const char* label3, const char* label4,
         bool unwrapAlign = false)
     {
+        const bool plotSensor = m_sensorThread.fullStream();
         std::vector<double> ys1(data.size()), ys2(data.size()), ys3(data.size()), ys4(data.size());
         for (size_t i = 0; i < data.size(); i++) {
             ys1[i] = getter1(data[i]);
@@ -1465,16 +1546,17 @@ private:
             unwrapInPlace(ys2);
             unwrapInPlace(ys3);
             unwrapInPlace(ys4);
-            alignToRef(ys2, ys1.front());
-            alignToRef(ys3, ys1.front());
-            alignToRef(ys4, ys1.front());
+            const double reference = plotSensor ? ys1.front() : ys2.front();
+            alignToRef(ys2, reference);
+            alignToRef(ys3, reference);
+            alignToRef(ys4, reference);
         }
 
         if (ImPlot::BeginPlot(title, ImVec2(-1, m_state.plotHeight))) {
             ImPlot::SetupAxes("Time (s)", "Value");
             ImPlot::SetupAxisLimits(ImAxis_X1, xs.front(), xs.back(), ImGuiCond_Always);
             std::vector<double> allY;
-            allY.insert(allY.end(), ys1.begin(), ys1.end());
+            if (plotSensor) allY.insert(allY.end(), ys1.begin(), ys1.end());
             allY.insert(allY.end(), ys2.begin(), ys2.end());
             allY.insert(allY.end(), ys3.begin(), ys3.end());
             allY.insert(allY.end(), ys4.begin(), ys4.end());
@@ -1484,7 +1566,7 @@ private:
             // Y axis: denser ticks (2x default) + 1-decimal labels for finer scale reading
             ImPlot::SetupAxisFormat(ImAxis_Y1, "%.1f");
             ImPlot::SetupAxisTicks(ImAxis_Y1, yMin, yMax, std::max(11, (int)(m_state.plotHeight / 18)));
-            ImPlot::PlotLine(label1, xs.data(), ys1.data(), (int)data.size());
+            if (plotSensor) ImPlot::PlotLine(label1, xs.data(), ys1.data(), (int)data.size());
             ImPlot::PlotLine(label2, xs.data(), ys2.data(), (int)data.size());
             ImPlot::PlotLine(label3, xs.data(), ys3.data(), (int)data.size());
             ImPlot::PlotLine(label4, xs.data(), ys4.data(), (int)data.size());
@@ -1511,7 +1593,8 @@ private:
     void renderEkfCompareWindow() {
         if (!m_state.showEkfCompareWindow) return;
         ImGui::SetNextWindowSize(ImVec2(900, 600), ImGuiCond_FirstUseEver);
-        ImGui::Begin("Euler Compare (Sensor vs Madgwick vs Complementary vs EKF)", &m_state.showEkfCompareWindow);
+        ImGui::Begin("Euler Compare", &m_state.showEkfCompareWindow);
+        if (!m_sensorThread.fullStream()) ImGui::TextDisabled("Host filters only in 9-axis mode.");
 
         std::vector<SensorData> data;
         m_buffer.fillLatest(data, m_state.historyLength);
@@ -2257,35 +2340,13 @@ private:
         }
     }
 
-    bool startRecording() {
-        bool success = m_sensorThread.startRecording();
-        if (success) {
-            m_state.isRecording = true;
-            m_state.recordFilePath = m_sensorThread.recordFilePath();
-        }
-        return success;
-    }
-
-    void stopRecording() {
-        m_state.isRecording = false;
-        std::string filePath;
-        m_sensorThread.stopRecording(m_samplingRate, filePath, m_pcDuration, m_sensorDuration,
-                                     m_expectedPcCount, m_expectedSensorCount, m_actualCount, m_diffRatio);
-        m_state.recordFilePath = filePath;
-        m_state.recordCount = m_actualCount;
-    }
-
-    uint64_t m_expectedPcCount = 0;
-    uint64_t m_expectedSensorCount = 0;
-    uint64_t m_actualCount = 0;
-    double m_pcDuration = 0.0;
-    double m_sensorDuration = 0.0;
-    double m_diffRatio = 0.0;
+    std::optional<ImuRecording::Summary> m_recordingSummary;
+    std::future<std::string> m_excelExport;
+    std::string m_excelExportStatus;
 
     DataBuffer& m_buffer;
     SensorThread& m_sensorThread;
     GuiState m_state;
-    int32_t m_samplingRate;
 
     // 球面误差图里 ±容差带和零线的复用缓冲（每帧重画，内容恒定）
     std::vector<double> m_bandHi, m_bandLo, m_bandZero;
@@ -2304,6 +2365,9 @@ private:
     std::string m_mapMsg = "build from field_survey.txt after marking cells";
     bool m_mapAuto = false;     ///< 自动选活动格（指纹定位）
     bool m_mapFpHeading = true; ///< 指纹包含场方位角（区分度最高，但要求放置朝向对齐）
+    std::string m_arrivalRecording;
+    int m_arrivalSelection = 0;
+    std::string m_arrivalFeedback;
     int m_autoCandidate = -1;   ///< 当前候选格（滞回）
     int m_autoStreak = 0;       ///< 候选连续命中帧数（60fps 下 60 帧约 1 s）
     int m_autoDispTick = 0;     ///< 状态行刷新节拍（每 30 帧 ≈ 0.5 s 刷新一次）

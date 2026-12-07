@@ -46,6 +46,7 @@
 #include "OpenZen.h"
 #include "DataBuffer.h"
 #include "SensorThread.h"
+#include "ExcelLogExport.h"
 #include "GuiRenderer.h"
 
 #include "imgui.h"
@@ -174,6 +175,42 @@ bool findBluetoothSensor(std::string& outIoType, std::string& outSensorName) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--export-excel") {
+        try {
+            const auto result = exportImuLogForExcel(argv[2]);
+            std::cout << result << '\n';
+            return result.rfind("Excel file: ", 0) == 0 ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << "Excel export failed: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    // Keep Bluetooth payload below the 100 Hz profiles that showed burst loss.
+    int samplingRate = 50;
+    bool fullStream = false;
+    bool lowPrecision = false;
+    for (int i = 1; i < argc; i += 2) {
+        const std::string_view option = argv[i];
+        const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
+        if (option == "--rate" && (value == "50" || value == "100")) {
+            samplingRate = value == "50" ? 50 : 100;
+        } else if (option == "--profile" && (value == "9axis" || value == "9axis16" || value == "full")) {
+            fullStream = value == "full";
+            lowPrecision = value == "9axis16";
+        } else {
+            std::cerr << "Usage: OpenZenVisualizer [--rate 50|100] [--profile 9axis|9axis16|full]"
+                         " or [--export-excel LOG.txt]\n";
+            return 1;
+        }
+    }
+    if (samplingRate == 100 && fullStream) {
+        std::cerr << "Use --rate 100 --profile 9axis16 or --rate 50 --profile full. "
+                     "The 100 Hz full profile has shown severe frame loss over Bluetooth.\n";
+        return 1;
+    }
+    std::cout << "Requested stream: " << samplingRate << " Hz | "
+              << ImuRecording::profileName(fullStream, lowPrecision) << std::endl;
+
     std::string ioType = "Bluetooth";
     std::string sensorName;
 
@@ -255,7 +292,7 @@ int main(int argc, char** argv) {
     // SensorThread:  传感器采集线程（生产者）
     // GuiRenderer:   可视化渲染（消费者）
     DataBuffer buffer(10000);
-    SensorThread sensorThread(buffer);
+    SensorThread sensorThread(buffer, samplingRate, fullStream, lowPrecision);
     GuiRenderer renderer(buffer, sensorThread);
 
     // 启动传感器线程（baudrate=0 使用默认值）

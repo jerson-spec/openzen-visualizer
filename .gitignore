@@ -12,6 +12,7 @@ mag_calib_samples.txt
 mag_field_map.txt
 field_survey.txt
 imu_data_*.txt
+imu_data_*_auto.tsv
 
 # 系统杂项
 Thumbs.db
@@ -23,3 +24,6 @@ Desktop.ini
 开题报告/
 交接文档*.md
 setup_new_build.bat
+
+#实验数据记录
+expe_imu_data/

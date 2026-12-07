@@ -71,6 +71,13 @@ public:
         double alphaRad(int idx) const {
             return std::atan2(-entries[idx].fieldLevel[1], entries[idx].fieldLevel[0]);
         }
+
+        /// Ideal signed correction (compensated heading minus raw heading).
+        /// The table's dHeading reports the opposite difference, cell minus reference.
+        double headingCorrectionRad(int idx) const {
+            const double diff = alphaRad(refIndex) - alphaRad(idx);
+            return std::atan2(std::sin(diff), std::cos(diff));
+        }
     };
 
     /// field_survey.txt 的一行（解析后的有效字段）
