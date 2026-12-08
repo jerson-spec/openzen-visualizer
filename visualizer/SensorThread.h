@@ -665,12 +665,14 @@ private:
                 const int act = m_fieldMapActive.load();
                 double dLevel[3];
                 if (fmap.ok && fmap.deltaLevel(act, dLevel)) {
-                    const double accD[3] = { acc[0], acc[1], acc[2] };
-                    const double aN = std::sqrt(accD[0] * accD[0] + accD[1] * accD[1]
-                                              + accD[2] * accD[2]);
+                    // Match Field Survey and the recorder: accToRollPitch takes
+                    // the original device acceleration and handles its sign.
+                    const double surveyAcc[3] = { imuData.a[0], imuData.a[1], imuData.a[2] };
+                    const double aN = std::sqrt(surveyAcc[0] * surveyAcc[0] + surveyAcc[1] * surveyAcc[1]
+                                              + surveyAcc[2] * surveyAcc[2]);
                     if (aN > 0.1) {
                         double roll, pitch;
-                        MagFieldMap::accToRollPitch(accD, roll, pitch);
+                        MagFieldMap::accToRollPitch(surveyAcc, roll, pitch);
                         // 当前测量的传感器系场向量 (uT) 与其水平系航向
                         const double Bs[3] = { (double)magRaw[0] * fit.fieldMag,
                                                (double)magRaw[1] * fit.fieldMag,
