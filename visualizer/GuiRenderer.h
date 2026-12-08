@@ -289,23 +289,67 @@ private:
 
         using RecordingState = ImuRecording::State;
         const auto recordingState = recording.state();
+        if (recordingState == RecordingState::Idle) {
+            ImGui::Checkbox("Record 1D route stations", &m_routeEnabled);
+            if (m_routeEnabled) {
+                ImGui::Combo("Route run", &m_routeRun, "Reference\0Test\0");
+                ImGui::InputDouble("Start position (cm)", &m_routeStartCm, 0.0, 0.0, "%.2f");
+                ImGui::InputDouble("Station spacing (cm)", &m_routeSpacingCm, 0.0, 0.0, "%.2f");
+                ImGui::Combo("Route direction", &m_routeDirection, "Increasing\0Decreasing\0");
+            }
+        }
         if (recordingState == RecordingState::Idle && m_sensorThread.isConnected()
             && m_sensorThread.eventAgeSeconds() < 1.5) {
-            if (ImGui::Button("Start Recording")) recording.requestStart();
+            if (ImGui::Button("Start Recording")) {
+                m_routeFeedback.clear();
+                if (!m_routeEnabled) {
+                    recording.requestStart();
+                } else {
+                    MagEllipsoidCalib::Result fit;
+                    m_sensorThread.magFitSnapshot(fit);
+                    const double step = m_routeDirection == 0 ? m_routeSpacingCm : -m_routeSpacingCm;
+                    if (!fit.ok) {
+                        m_routeFeedback = "Load a valid magnetometer calibration before recording a route.";
+                    } else if (!std::isfinite(m_routeStartCm) || !std::isfinite(m_routeSpacingCm)
+                               || m_routeSpacingCm < 0.01) {
+                        m_routeFeedback = "Enter a finite start position and positive station spacing.";
+                    } else if (recording.requestStart(ImuRecording::RouteConfig{m_routeRun == 0, step, fit})) {
+                        m_routeNextCm = m_routeStartCm;
+                    } else {
+                        m_routeFeedback = "Could not start route recording.";
+                    }
+                }
+            }
         } else if (recordingState == RecordingState::Recording) {
             if (ImGui::Button("Stop Recording")) recording.requestStop();
             const auto path = recording.path();
             if (!path.empty()) ImGui::Text("File: %s", path.c_str());
+            if (m_routeEnabled) {
+                ImGui::InputDouble("Station position (cm)", &m_routeNextCm, 0.0, 0.0, "%.2f");
+                ImGui::BeginDisabled(m_sensorThread.eventAgeSeconds() >= 1.5);
+                if (ImGui::Button("Mark station")) {
+                    if (recording.markRouteStation(WallClockSource{}(), m_routeNextCm)) {
+                        m_routeFeedback = "Marked " + std::to_string(m_routeNextCm) + " cm";
+                        m_routeNextCm += m_routeDirection == 0 ? m_routeSpacingCm : -m_routeSpacingCm;
+                    } else {
+                        m_routeFeedback = "Station not recorded. Check the position, direction and recording status.";
+                    }
+                }
+                ImGui::EndDisabled();
+            }
         } else if (recordingState == RecordingState::Starting) {
             ImGui::TextUnformatted("Opening recording...");
         } else if (recordingState == RecordingState::Stopping) {
             ImGui::TextUnformatted("Saving recording...");
         }
+        if (!m_routeFeedback.empty()) ImGui::TextWrapped("%s", m_routeFeedback.c_str());
 
         if (m_recordingSummary && recordingState == RecordingState::Idle) {
             const auto& summary = *m_recordingSummary;
             if (!summary.path.empty()) ImGui::Text("File: %s", summary.path.c_str());
             if (!summary.autoPath.empty()) ImGui::Text("Auto log: %s", summary.autoPath.c_str());
+            if (!summary.routePath.empty())
+                ImGui::Text("Route log: %s (%u stations)", summary.routePath.c_str(), summary.routeStations);
             if (!summary.status.empty()) ImGui::TextUnformatted(summary.status.c_str());
             ImGui::Text("Recorded: %llu samples", summary.actual);
             if (summary.receivedRate > 0.0)
@@ -758,6 +802,15 @@ private:
         } else if (!m_arrivalFeedback.empty()) {
             ImGui::TextUnformatted(m_arrivalFeedback.c_str());
         }
+
+        const bool moving = isRecording && recording.autoMoving();
+        ImGui::BeginDisabled(!canMarkArrival || moving);
+        if (ImGui::Button("Start moving")) {
+            m_arrivalFeedback = recording.markAutoMoving(WallClockSource{}())
+                ? "Moving. Mark arrival after the sensor settles."
+                : "Movement was not recorded.";
+        }
+        ImGui::EndDisabled();
 
         if (!hasCells) {
             logUnavailable("NO_MAP");
@@ -2341,6 +2394,13 @@ private:
     }
 
     std::optional<ImuRecording::Summary> m_recordingSummary;
+    bool m_routeEnabled = false;
+    int m_routeRun = 0;
+    int m_routeDirection = 0;
+    double m_routeStartCm = 0.0;
+    double m_routeSpacingCm = 10.0;
+    double m_routeNextCm = 0.0;
+    std::string m_routeFeedback;
     std::future<std::string> m_excelExport;
     std::string m_excelExportStatus;
 

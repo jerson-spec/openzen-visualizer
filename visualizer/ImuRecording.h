@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DataBuffer.h"
+#include "MagEllipsoidCalib.h"
 #include "MagFieldMap.h"
 #include "ZenTypes.h"
 
@@ -40,6 +41,12 @@ public:
         std::optional<double> next;
     };
 
+    struct RouteConfig {
+        bool reference;
+        double signedStepCm;
+        MagEllipsoidCalib::Result calibration;
+    };
+
     explicit ImuRecording(int rate = kRate, bool fullStream = true, bool lowPrecision = false)
         : m_sampleRate(rate), m_fullStream(fullStream), m_lowPrecision(lowPrecision) {}
 
@@ -51,8 +58,10 @@ public:
     struct Summary {
         std::string path;
         std::string autoPath;
+        std::string routePath;
         std::string status;
         uint64_t actual = 0;
+        unsigned routeStations = 0;
         uint64_t missing = 0;
         uint64_t missingBursts = 0;
         uint64_t longestMissingBurst = 0;
@@ -73,9 +82,14 @@ public:
         m_available = available;
     }
 
-    bool requestStart() {
+    bool requestStart(std::optional<RouteConfig> route = std::nullopt) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_available || state() != State::Idle) return false;
+        if (route && (!std::isfinite(route->signedStepCm) || std::abs(route->signedStepCm) < 0.01
+            || !route->calibration.ok || !std::isfinite(route->calibration.fieldMag)
+            || route->calibration.fieldMag <= 0.0)) return false;
+        m_route = route;
+        m_routeFailed.store(false);
         m_state.store(State::Starting);
         return true;
     }
@@ -102,10 +116,40 @@ public:
     bool markAutoArrival(double now, const std::string& cell) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (state() != State::Recording || cell.empty()
-            || !queueAutoEvent({now, cell, std::nullopt})) return false;
+            || !queueAutoEvent({now, "arrival", cell, std::nullopt})) return false;
         m_trueCell = cell;
+        m_autoMoving = false;
         // Capture the first decision after crossing the station boundary.
         m_lastAuto.reset();
+        return true;
+    }
+
+    bool autoMoving() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return state() == State::Recording && m_autoMoving;
+    }
+
+    bool markAutoMoving(double now) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (state() != State::Recording || m_autoMoving
+            || !queueAutoEvent({now, "moving", m_trueCell, std::nullopt})) return false;
+        m_trueCell.clear();
+        m_autoMoving = true;
+        m_lastAuto.reset();
+        return true;
+    }
+
+    bool markRouteStation(double now, double positionCm) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (state() != State::Recording || !m_route || m_routeFailed.load() ||
+            !std::isfinite(now) || now < m_start || !std::isfinite(positionCm) ||
+            m_routePendingStations.size() >= 4096) return false;
+        if (m_lastRouteStation && (now <= m_lastRouteStation->time ||
+            (positionCm - m_lastRouteStation->positionCm) * m_route->signedStepCm <= 0.0))
+            return false;
+        m_lastRouteStation = RouteStation{now, positionCm};
+        m_routePendingStations.push_back(*m_lastRouteStation);
+        m_routePending.store(true);
         return true;
     }
 
@@ -119,7 +163,7 @@ public:
             || decision.candidate != m_lastAuto->candidate || decision.active != m_lastAuto->active
             || decision.useHeading != m_lastAuto->useHeading;
         if ((changed || now - m_lastAutoTime >= 0.2)
-            && queueAutoEvent({now, m_trueCell, decision})) {
+            && queueAutoEvent({now, "decision", m_trueCell, decision})) {
             m_lastAuto = decision;
             m_lastAutoTime = now;
         }
@@ -129,6 +173,7 @@ public:
         const auto current = state();
         if (current == State::Starting) open(now);
         if (current == State::Recording && m_autoPending.load()) flushAutoEvents();
+        if (current == State::Recording && m_routePending.load()) flushRouteStations();
         if (current == State::Stopping) close(now, link, {});
     }
 
@@ -142,8 +187,13 @@ public:
     }
 
     void write(const ZenImuData& imu, const SensorData& data, double arrival,
-               bool useMag, int mapCell, const std::string& link) {
+               bool useMag, int mapCell, const std::string& link,
+               const MagEllipsoidCalib::Result* calibration = nullptr) {
         if (state() != State::Recording) return;
+        if (m_route && (!calibration || !sameCalibration(m_route->calibration, *calibration))) {
+            close(arrival, link, "Magnetometer calibration changed during route");
+            return;
+        }
 
         const double acc[3] = {data.acc[0], data.acc[1], data.acc[2]};
         const double raw[3] = {data.magUnc[0], data.magUnc[1], data.magUnc[2]};
@@ -198,13 +248,73 @@ public:
 private:
     struct AutoEvent {
         double time;
+        const char* kind;
         std::string trueCell;
         std::optional<AutoDecision> decision;
     };
 
+    struct RouteStation {
+        double time;
+        double positionCm;
+    };
+
+    static bool sameCalibration(const MagEllipsoidCalib::Result& left, const MagEllipsoidCalib::Result& right) {
+        return right.ok && left.fieldMag == right.fieldMag &&
+            std::equal(left.center, left.center + 3, right.center) &&
+            std::equal(left.M, left.M + 9, right.M);
+    }
+
     static std::filesystem::path autoLogPath(const std::string& recordingPath) {
         const std::filesystem::path path(recordingPath);
         return path.parent_path() / (path.stem().string() + "_auto.txt");
+    }
+
+    static std::filesystem::path routeLogPath(const std::string& recordingPath) {
+        auto path = std::filesystem::path(recordingPath);
+        return path.replace_filename(path.stem().string() + "_route.txt");
+    }
+
+    void flushRouteStations() {
+        std::vector<RouteStation> stations;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            stations.swap(m_routePendingStations);
+            m_routePending.store(false);
+        }
+        if (stations.empty() || m_routeFailed.load()) return;
+        if (!m_routeFile.is_open()) {
+            const auto path = routeLogPath(m_summary.path);
+            m_routeFile.clear();
+            m_routeFile.open(path, std::ios::out | std::ios::binary);
+            m_routeFile.write("\xFF\xFE", 2);
+            if (!writeUnicodeText(m_routeFile,
+                "HostElapsed(s)\tStation\tPosition(cm)\tRun\tStep(cm)\tFieldMag(uT)\tSamplingRate(Hz)\tCalibration\r\n")) {
+                m_routeFailed.store(true);
+                return;
+            }
+            m_summary.routePath = path.string();
+            std::ostringstream calibration;
+            calibration.imbue(std::locale::classic());
+            calibration << std::setprecision(std::numeric_limits<double>::max_digits10)
+                        << m_route->calibration.fieldMag;
+            for (double value : m_route->calibration.center) calibration << ',' << value;
+            for (double value : m_route->calibration.M) calibration << ',' << value;
+            m_routeCalibration = calibration.str();
+        }
+        std::ostringstream rows;
+        rows.imbue(std::locale::classic());
+        rows << std::fixed << std::setprecision(6);
+        auto count = m_summary.routeStations;
+        for (const auto& station : stations) {
+            rows << station.time - m_start << '\t' << ++count << '\t' << station.positionCm << '\t'
+                 << (m_route->reference ? "reference" : "test") << '\t' << m_route->signedStepCm << '\t'
+                 << m_route->calibration.fieldMag << '\t' << m_sampleRate << '\t' << m_routeCalibration << "\r\n";
+        }
+        if (writeUnicodeText(m_routeFile, rows.str()) && m_routeFile.flush()) {
+            m_summary.routeStations = count;
+        } else {
+            m_routeFailed.store(true);
+        }
     }
 
     bool queueAutoEvent(AutoEvent event) {
@@ -242,8 +352,7 @@ private:
         rows.imbue(std::locale::classic());
         rows << std::fixed << std::setprecision(6);
         for (const auto& event : events) {
-            rows << event.time - m_start << '\t'
-                << (event.decision ? "decision" : "arrival") << '\t' << event.trueCell << '\t';
+            rows << event.time - m_start << '\t' << event.kind << '\t' << event.trueCell << '\t';
             if (const auto& d = event.decision) {
                 rows << d->candidate << '\t' << d->active << '\t' << d->status << '\t';
                 if (d->score) rows << *d->score;
@@ -282,7 +391,8 @@ private:
         m_summary.path = std::string(stem) + ".txt";
         std::error_code error;
         for (unsigned suffix = 1; !error && (std::filesystem::exists(m_summary.path, error)
-                 || (!error && std::filesystem::exists(autoLogPath(m_summary.path), error))); ++suffix)
+                 || (!error && std::filesystem::exists(autoLogPath(m_summary.path), error))
+                 || (!error && std::filesystem::exists(routeLogPath(m_summary.path), error))); ++suffix)
             m_summary.path = std::string(stem) + "_" + std::to_string(suffix) + ".txt";
         if (!error) m_file.open(m_summary.path, std::ios::out | std::ios::binary);
         if (!m_file.is_open()) {
@@ -313,7 +423,9 @@ private:
         }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_trueCell.clear();
+        m_autoMoving = false;
         m_lastAuto.reset();
+        m_lastRouteStation.reset();
         m_droppedAutoEvents = 0;
         m_activePath = m_summary.path;
         m_row.imbue(std::locale::classic());
@@ -367,6 +479,15 @@ private:
         if (m_summary.actual > 1 && sampleSpan > 0.0)
             m_summary.receivedRate = (m_summary.actual - 1) / sampleSpan;
         flushAutoEvents();
+        flushRouteStations();
+        if (m_routeFile.is_open()) {
+            m_routeFile.close();
+            if (!m_routeFile) m_routeFailed.store(true);
+        }
+        if (m_routeFailed.load()) {
+            if (!m_summary.status.empty()) m_summary.status += " / ";
+            m_summary.status += "Route log write failed";
+        }
         if (m_autoFile.is_open()) {
             m_autoFile.close();
             if (!m_autoFile) m_autoFailed = true;
@@ -402,6 +523,10 @@ private:
             }
             if (!m_summary.autoPath.empty())
                 stats << "Auto-selection log:" << valueColumn << m_summary.autoPath << "\r\n";
+            if (!m_summary.routePath.empty())
+                stats << "Route log:" << valueColumn << m_summary.routePath << "\r\n"
+                      << "Route stations:" << valueColumn << m_summary.routeStations << "\r\n";
+            if (m_routeFailed.load()) stats << "Route log error:" << valueColumn << "Write failed\r\n";
             if (m_droppedAutoEvents != 0)
                 stats << "Dropped auto-selection events:" << valueColumn << m_droppedAutoEvents << "\r\n";
             if (m_autoFailed) stats << "Auto-selection log error:" << valueColumn << "Write failed\r\n";
@@ -434,9 +559,17 @@ private:
     std::atomic<bool> m_autoPending{false};
     std::optional<AutoDecision> m_lastAuto;
     std::string m_trueCell;
+    bool m_autoMoving = false;
     double m_lastAutoTime = 0.0;
     unsigned m_droppedAutoEvents = 0;
     bool m_autoFailed = false;
+    std::optional<RouteConfig> m_route;
+    std::optional<RouteStation> m_lastRouteStation;
+    std::string m_routeCalibration;
+    std::vector<RouteStation> m_routePendingStations;
+    std::ofstream m_routeFile;
+    std::atomic<bool> m_routePending{false};
+    std::atomic<bool> m_routeFailed{false};
     Summary m_summary;
     double m_start = 0.0;
     double m_previousArrival = 0.0;
